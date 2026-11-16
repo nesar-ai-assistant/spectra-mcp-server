@@ -1,17 +1,29 @@
 """Optional HPC dispatch: run this server's compute kernels on DOE facilities.
 
-Local execution is the default and is untouched by this module. Calling
-set_dispatch("polaris"|"perlmutter") routes the compute-heavy tools through
-the hep-genesis dispatch engine instead: the tools/ package is staged to the
-facility, the kernel runs on a compute node via IRI, and results (plus any
-files the kernel wrote) come back to this machine.
+Local execution is the default and is untouched by this module. Two modes:
 
-Requirements on the machine RUNNING THIS SERVER (only for remote sites):
+CLIENT-SIDE (hosted deployments — recommended): this server holds NO
+credentials. export_dispatch_pack hands the tools/ kernels to the client,
+and the client's hep-genesis harness — which owns the facility tokens,
+Globus endpoint, project and workdir — stages and submits them itself
+(facility-server run_pack_kernel tool / sidecar POST /jobs pack=). A VM
+deployment needs nothing beyond this server.
+
+SERVER-SIDE (running the server on your own machine): calling
+set_dispatch("polaris"|"perlmutter") routes the compute-heavy tools through
+the hep-genesis dispatch engine in THIS process: the tools/ package is
+staged to the facility, the kernel runs on a compute node via IRI, and
+results come back to this machine. Requirements on this host:
 - the hep-genesis backend importable in this environment
   (pip install -e <hep-genesis-agent>/backend[iri])
 - facility sign-in (hep-genesis-alcf-auth / -transfer-auth CLIs, or the
   desktop app's HPC panel) — check with the auth_status tool
-- Globus Connect Personal running (staging + fetch-back use it)
+- a Globus endpoint (Globus Connect Personal) for ALCF staging/fetch-back.
+  NERSC needs NO Globus endpoint: with no GCP on this host (or with
+  DISPATCH_STAGING=iri) the engine stages up and fetches results back over
+  the IRI filesystem API.
+Do not use server-side mode on shared/hosted deployments — one identity's
+credentials and allocation would serve every client.
 
 State is process-local and read at call time, so an agent can flip sites
 per message. Nothing here imports hep_genesis until a remote site is chosen.
@@ -24,7 +36,68 @@ TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 
 _state = {"site": "local"}
 
-__all__ = ["set_dispatch", "get_dispatch", "auth_status"]
+__all__ = ["set_dispatch", "get_dispatch", "auth_status", "export_dispatch_pack"]
+
+_PACK_MAX_FILES = 200
+_PACK_MAX_BYTES = 10 * 1024 * 1024
+
+
+def export_dispatch_pack() -> dict:
+    """Hand this server's compute kernels to the CLIENT for HPC dispatch.
+
+    Returns the ``tools/`` kernels package as in-band text files plus a
+    manifest (kernel entry points, per-backend pip requirements for the
+    compute node, walltime hints). The CLIENT — which holds the facility
+    tokens, Globus endpoint, project and workdir — stages and submits the
+    kernels with ITS OWN credentials (e.g. the hep-genesis facility servers'
+    run_pack_kernel tool). Nothing credential-shaped is needed on, or
+    returned by, this server.
+
+    Clients that recognise the ``dispatch_pack`` key should save the files
+    locally and NOT echo their contents into the conversation.
+    """
+    files: dict[str, str] = {}
+    total = 0
+    for path in sorted(TOOLS_DIR.rglob("*.py")):
+        rel = path.relative_to(TOOLS_DIR)
+        if any(part.startswith((".", "__pycache__")) for part in rel.parts):
+            continue
+        text = path.read_text()
+        total += len(text.encode())
+        if len(files) >= _PACK_MAX_FILES or total > _PACK_MAX_BYTES:
+            raise RuntimeError(
+                f"tools/ package exceeds pack limits ({_PACK_MAX_FILES} files / "
+                f"{_PACK_MAX_BYTES} bytes) — prune before exporting."
+            )
+        files[f"tools/{rel}"] = text
+
+    return {
+        "dispatch_pack": {
+            "name": "tools",
+            "server": "spectra-mcp-server",
+            "file_count": len(files),
+            "bytes": total,
+            "files": files,
+            "kernels": {
+                "run_class": {
+                    "function": "cosmology.run_class",
+                    "args": {
+                        "params": "dict (CLASS params from base_params/lcdm/nu_mass/wcdm)",
+                        "k": "list[float] (wavenumbers in h/Mpc)",
+                        "z": "float (redshift)",
+                    },
+                    "pip_deps": ["classy"],
+                    "duration_hint_s": {"default": 600},
+                    "returns": "np.ndarray P(k) in (Mpc/h)^3",
+                },
+            },
+            "usage": (
+                "Save these files on the CLIENT machine, then dispatch with the "
+                "hep-genesis facility server: run_pack_kernel(pack=<saved dir>/tools, "
+                "function='cosmology.run_class', args={...}, pip_deps=['classy'])."
+            ),
+        }
+    }
 
 
 def _engine():
@@ -94,15 +167,19 @@ def run_kernel(function: str, args: dict, pip_deps: list[str] | None = None,
     return result
 
 
-def set_dispatch(site: str) -> str:
+def set_dispatch(site: str, artifact_dir: str | None = None) -> str:
     """Set where compute-heavy tools execute: 'local' (this machine),
     'polaris' (ALCF) or 'perlmutter' (NERSC).
 
     Remote sites run each compute call as one facility job (staging + queue +
     walltime: minutes, not seconds) and need facility sign-in — check with
     auth_status. Light tools (plots, filters on existing files) always run
-    locally. Returns the active configuration.
+    locally. Optional artifact_dir sets where produced files are fetched back
+    to (e.g. a research project's jobs/ directory). Returns the active
+    configuration.
     """
+    if artifact_dir:
+        os.environ["DISPATCH_ARTIFACT_DIR"] = str(Path(artifact_dir).expanduser())
     site = (site or "").strip().lower()
     if site in ("local", "off", "none", ""):
         _state["site"] = "local"
@@ -113,13 +190,8 @@ def set_dispatch(site: str) -> str:
         site = "perlmutter"
     else:
         return f"Unknown site {site!r}. Use 'local', 'polaris', or 'perlmutter'."
-    # Import the engine NOW: a missing install fails here with instructions,
-    # and hep_genesis's .env load (override=True at import) happens before we
-    # touch the environment below, so it cannot clobber what we set.
     _engine()
-    # Transfer-token selection inside hep_genesis.iri reads DISPATCH_TARGET.
     os.environ["DISPATCH_TARGET"] = site
-    # Fetch produced files back to a GCP-visible folder (never a dot-folder).
     os.environ.setdefault(
         "DISPATCH_ARTIFACT_DIR", str(Path.home() / "hep-genesis" / "artifacts")
     )
